@@ -1,0 +1,297 @@
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+import seaborn as sns
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import StandardScaler, LabelEncoder
+from sklearn.metrics import accuracy_score, classification_report, confusion_matrix
+import tensorflow as tf
+from tensorflow import keras
+from tensorflow.keras import layers
+import warnings
+warnings.filterwarnings('ignore')
+
+# LOAD DATASET
+# Replace 'your_dataset.csv' with your actual CSV file path
+df = pd.read_csv('E:\AIML-JAVA-PYTHON\indexData.csv')
+
+print(f"Dataset loaded successfully!")
+print(f"Shape: {df.shape}")
+
+# CHECK HEAD AND TAIL
+print("\nFirst 5 rows:")
+print(df.head())
+print("\nLast 5 rows:")
+print(df.tail())
+
+# EXPLORE DATASET
+print("\nDataset Info:")
+print(df.info())
+
+print("\nDataset Description:")
+print(df.describe())
+
+print("\nDataset Shape:")
+print(f"Rows: {df.shape[0]}, Columns: {df.shape[1]}")
+
+print("\nColumn Names:")
+print(df.columns.tolist())
+
+print("\nData Types:")
+print(df.dtypes)
+
+print("\nUnique Values per Column:")
+for col in df.columns:
+    print(f"{col}: {df[col].nunique()}")
+
+# CHECK AND HANDLE MISSING VALUES
+print("\nMissing Values Count:")
+print(df.isnull().sum())
+
+print("\nMissing Values Percentage:")
+print((df.isnull().sum() / len(df)) * 100)
+
+# Fill missing values
+print("\nFilling missing values...")
+for col in df.columns:
+    if df[col].isnull().sum() > 0:
+        if df[col].dtype in ['float64', 'int64']:
+            # Fill numerical columns with median
+            df[col].fillna(df[col].median(), inplace=True)
+        else:
+            # Fill categorical columns with mode
+            df[col].fillna(df[col].mode()[0], inplace=True)
+
+print("Missing values after filling:")
+print(df.isnull().sum())
+
+# DATA PREPROCESSING
+print("\nData Preprocessing...")
+
+# Drop Index column if it exists
+if 'Index' in df.columns:
+    df = df.drop('Index', axis=1)
+
+# Convert Date to datetime and extract features
+if 'Date' in df.columns:
+    df['Date'] = pd.to_datetime(df['Date'])
+    df['Year'] = df['Date'].dt.year
+    df['Month'] = df['Date'].dt.month
+    df['Day'] = df['Date'].dt.day
+    df['DayOfWeek'] = df['Date'].dt.dayofweek
+    df = df.drop('Date', axis=1)
+
+# Create target variable (predicting next day's price movement)
+# 0: Down, 1: Stable, 2: Up
+df['Price_Change'] = df['Close'].pct_change()
+df['target'] = pd.cut(df['Price_Change'], bins=[-np.inf, -0.01, 0.01, np.inf], labels=[0, 1, 2])
+df = df.drop('Price_Change', axis=1)
+
+# Drop first row with NaN target
+df = df.dropna(subset=['target'])
+
+# Separate features and target
+X = df.drop('target', axis=1)
+y = df['target'].astype(int)
+
+print(f"\nFeatures shape: {X.shape}")
+print(f"Target shape: {y.shape}")
+
+# Check for duplicate rows
+duplicates = df.duplicated().sum()
+print(f"\nDuplicate rows: {duplicates}")
+if duplicates > 0:
+    df = df.drop_duplicates()
+    print("Duplicates removed!")
+
+# Encode target if needed (already numeric in this example)
+print(f"\nTarget distribution:")
+print(y.value_counts())
+
+# Standardize features
+scaler = StandardScaler()
+X_scaled = scaler.fit_transform(X)
+X_scaled = pd.DataFrame(X_scaled, columns=X.columns)
+
+print("\nFeatures standardized!")
+print(X_scaled.head())
+
+# SPLIT DATASET
+print("\nSplitting dataset...")
+
+X_train, X_test, y_train, y_test = train_test_split(
+    X_scaled, y, test_size=0.2, random_state=42, stratify=y
+)
+
+print(f"Training set size: {X_train.shape[0]} samples")
+print(f"Testing set size: {X_test.shape[0]} samples")
+print(f"Training set shape: {X_train.shape}")
+print(f"Testing set shape: {X_test.shape}")
+
+# Reshape for transformer (samples, sequence_length, features)
+# For tabular data, we treat each feature as a time step
+X_train_reshaped = X_train.values.reshape(X_train.shape[0], X_train.shape[1], 1)
+X_test_reshaped = X_test.values.reshape(X_test.shape[0], X_test.shape[1], 1)
+
+print(f"\nReshaped training data: {X_train_reshaped.shape}")
+print(f"Reshaped testing data: {X_test_reshaped.shape}")
+
+# BUILD TRANSFORMER MODEL
+print("\nBuilding Transformer Model...")
+
+def transformer_encoder(inputs, head_size, num_heads, ff_dim, dropout=0):
+    # Multi-head attention
+    x = layers.MultiHeadAttention(
+        key_dim=head_size, num_heads=num_heads, dropout=dropout
+    )(inputs, inputs)
+    x = layers.Dropout(dropout)(x)
+    x = layers.LayerNormalization(epsilon=1e-6)(x)
+    res = x + inputs
+    
+    # Feed forward network
+    x = layers.Conv1D(filters=ff_dim, kernel_size=1, activation="relu")(res)
+    x = layers.Dropout(dropout)(x)
+    x = layers.Conv1D(filters=inputs.shape[-1], kernel_size=1)(x)
+    x = layers.LayerNormalization(epsilon=1e-6)(x)
+    return x + res
+
+def build_transformer_model(input_shape, num_classes, head_size=256, num_heads=4, 
+                           ff_dim=4, num_transformer_blocks=2, mlp_units=[128], 
+                           dropout=0.25, mlp_dropout=0.4):
+    inputs = keras.Input(shape=input_shape)
+    x = inputs
+    
+    # Transformer blocks
+    for _ in range(num_transformer_blocks):
+        x = transformer_encoder(x, head_size, num_heads, ff_dim, dropout)
+    
+    # Global average pooling
+    x = layers.GlobalAveragePooling1D(data_format="channels_first")(x)
+    
+    # MLP layers
+    for dim in mlp_units:
+        x = layers.Dense(dim, activation="relu")(x)
+        x = layers.Dropout(mlp_dropout)(x)
+    
+    # Output layer
+    outputs = layers.Dense(num_classes, activation="softmax")(x)
+    
+    return keras.Model(inputs, outputs)
+
+# Build model
+input_shape = X_train_reshaped.shape[1:]
+num_classes = len(np.unique(y))
+
+model = build_transformer_model(
+    input_shape=input_shape,
+    num_classes=num_classes,
+    head_size=64,
+    num_heads=4,
+    ff_dim=4,
+    num_transformer_blocks=2,
+    mlp_units=[128, 64],
+    dropout=0.25,
+    mlp_dropout=0.3
+)
+
+model.compile(
+    optimizer=keras.optimizers.Adam(learning_rate=0.001),
+    loss="sparse_categorical_crossentropy",
+    metrics=["accuracy"]
+)
+
+print("\nModel Architecture:")
+model.summary()
+
+# TRAIN MODEL
+print("\nTraining Transformer Model...")
+
+# Callbacks
+early_stopping = keras.callbacks.EarlyStopping(
+    monitor="val_loss", patience=10, restore_best_weights=True
+)
+
+reduce_lr = keras.callbacks.ReduceLROnPlateau(
+    monitor="val_loss", factor=0.5, patience=5, min_lr=1e-7
+)
+
+# Train the model
+epochs = 50
+batch_size = 32
+
+print(f"\nTraining for {epochs} epochs with batch size {batch_size}...")
+
+history = model.fit(
+    X_train_reshaped, y_train,
+    validation_split=0.2,
+    epochs=epochs,
+    batch_size=batch_size,
+    callbacks=[early_stopping, reduce_lr],
+    verbose=1
+)
+
+# MAKE PREDICTIONS
+print("\nMaking Predictions...")
+
+# Predictions on test set
+y_pred_proba = model.predict(X_test_reshaped)
+y_pred = np.argmax(y_pred_proba, axis=1)
+
+print("\nFirst 10 predictions:")
+print(y_pred[:10])
+print("\nFirst 10 actual values:")
+print(y_test.values[:10])
+
+# EVALUATE PERFORMANCE
+print("\nEvaluating Model Performance...")
+
+# Accuracy
+accuracy = accuracy_score(y_test, y_pred)
+print(f"\nTest Accuracy: {accuracy:.4f} ({accuracy*100:.2f}%)")
+
+# Classification Report
+print("\nClassification Report:")
+print(classification_report(y_test, y_pred))
+
+# Confusion Matrix
+cm = confusion_matrix(y_test, y_pred)
+print("\nConfusion Matrix:")
+print(cm)
+
+# Plot training history
+plt.figure(figsize=(14, 5))
+
+plt.subplot(1, 2, 1)
+plt.plot(history.history['loss'], label='Training Loss')
+plt.plot(history.history['val_loss'], label='Validation Loss')
+plt.title('Model Loss Over Epochs')
+plt.xlabel('Epoch')
+plt.ylabel('Loss')
+plt.legend()
+plt.grid(True)
+
+plt.subplot(1, 2, 2)
+plt.plot(history.history['accuracy'], label='Training Accuracy')
+plt.plot(history.history['val_accuracy'], label='Validation Accuracy')
+plt.title('Model Accuracy Over Epochs')
+plt.xlabel('Epoch')
+plt.ylabel('Accuracy')
+plt.legend()
+plt.grid(True)
+
+plt.tight_layout()
+plt.savefig('training_history.png', dpi=300, bbox_inches='tight')
+print("\nTraining history plot saved as 'training_history.png'")
+
+# Plot confusion matrix
+plt.figure(figsize=(8, 6))
+sns.heatmap(cm, annot=True, fmt='d', cmap='Blues')
+plt.title('Confusion Matrix')
+plt.ylabel('Actual')
+plt.xlabel('Predicted')
+plt.savefig('confusion_matrix.png', dpi=300, bbox_inches='tight')
+print("Confusion matrix plot saved as 'confusion_matrix.png'")
+
+plt.show()
+
+print("\nAnalysis Complete!")
